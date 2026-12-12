@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components/ui/input-otp'
 import { Label } from '@/components/ui/label'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -13,90 +14,171 @@ import { AuditsTab } from './tabs/audits-tab'
 import { NoQrTab } from './tabs/noqr-tab'
 import { UnauditedTab } from './tabs/unaudited-tab'
 
-export default function AdminApp() {
-  const [password, setPassword] = useState(() => sessionStorage.getItem('admin_password') || '')
+type AuthState = 'checking' | 'login' | 'ready'
+interface Challenge { id: string; sentTo: string[]; length: number }
+
+function LoginCard({ onDone }: { onDone: () => void }) {
   const [pwInput, setPwInput] = useState('')
-  const [loginError, setLoginError] = useState(false)
-  const [loggingIn, setLoggingIn] = useState(false)
+  const [code, setCode] = useState('')
+  const [challenge, setChallenge] = useState<Challenge | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const submitPassword = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const r = await adminApi.login(pwInput)
+      if (r.otp_required) {
+        setChallenge({ id: r.challenge, sentTo: r.sent_to, length: r.otp_length })
+        setCode('')
+      } else {
+        onDone()
+      }
+    } catch (e) {
+      setError(e instanceof ApiError && e.status === 401 ? 'Wrong password. Try again.' : (e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitCode = async (value = code) => {
+    if (!challenge || value.length !== challenge.length) return
+    setBusy(true)
+    setError(null)
+    try {
+      await adminApi.verifyOtp(challenge.id, value)
+      onDone()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 410) {
+        setChallenge(null)
+        setPwInput('')
+        setError(e.message)
+      } else {
+        setError(e instanceof ApiError && e.status === 401 ? 'Wrong code. Try again.' : (e as Error).message)
+        setCode('')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex min-h-dvh items-center justify-center p-3 sm:p-4">
+      <Card className="w-full max-w-sm">
+        <CardHeader>
+          <CardTitle>Admin dashboard</CardTitle>
+          <CardDescription>
+            {challenge
+              ? `Enter the ${challenge.length}-digit code sent to ${challenge.sentTo.join(', ')}.`
+              : 'Enter the admin password to continue.'}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {challenge ? (
+            <form id="login-form" className="grid justify-items-center gap-2" onSubmit={(e) => { e.preventDefault(); void submitCode() }}>
+              <Label htmlFor="admin-code" className="sr-only">Login code</Label>
+              <InputOTP id="admin-code" maxLength={challenge.length} value={code} autoFocus disabled={busy}
+                inputMode="numeric" autoComplete="one-time-code" pattern="^[0-9]+$" className="text-base"
+                onChange={setCode} onComplete={(v: string) => void submitCode(v)}>
+                <InputOTPGroup>
+                  {Array.from({ length: challenge.length }, (_, i) => (
+                    <InputOTPSlot key={i} index={i} className="size-11 text-base" aria-invalid={!!error || undefined} />
+                  ))}
+                </InputOTPGroup>
+              </InputOTP>
+              {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+            </form>
+          ) : (
+            <form id="login-form" className="grid gap-2" onSubmit={(e) => { e.preventDefault(); void submitPassword() }}>
+              <Label htmlFor="admin-password">Password</Label>
+              <Input id="admin-password" type="password" autoComplete="current-password" value={pwInput} autoFocus
+                className="h-11 text-base" onChange={(e) => setPwInput(e.target.value)} aria-invalid={!!error || undefined} />
+              {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+            </form>
+          )}
+        </CardContent>
+        <CardFooter className="flex-col gap-2">
+          <Button type="submit" form="login-form" size="lg" className="h-11 w-full"
+            disabled={busy || (challenge ? code.length !== challenge.length : !pwInput)}>
+            {busy && <Spinner />} {challenge ? 'Verify' : 'Continue'}
+          </Button>
+          {challenge ? (
+            <Button variant="outline" size="lg" className="h-11 w-full" disabled={busy}
+              onClick={() => { setChallenge(null); setError(null); setPwInput('') }}>Start over</Button>
+          ) : (
+            <Button asChild variant="outline" size="lg" className="h-11 w-full"><a href="/">Back to scanner</a></Button>
+          )}
+        </CardFooter>
+      </Card>
+    </div>
+  )
+}
+
+export default function AdminApp() {
+  const [auth, setAuth] = useState<AuthState>('checking')
   const [audits, setAudits] = useState<AuditRecord[]>([])
   const [manual, setManual] = useState<ManualAsset[]>([])
   const [resolveToken, setResolveToken] = useState(() => getStoredToken('audit_snipeit_token') || '')
   const { confirm, dialog } = useConfirm()
 
-  const logout = useCallback(() => {
-    sessionStorage.removeItem('admin_password')
-    setPassword('')
+  useEffect(() => {
+    sessionStorage.removeItem('admin_password') // left behind by older versions
+    adminApi.session()
+      .then((s) => setAuth(s.authenticated ? 'ready' : 'login'))
+      .catch(() => setAuth('login'))
   }, [])
+
+  const expired = useCallback(() => {
+    toast('Session expired. Log in again.')
+    setAuth('login')
+  }, [])
+
+  const logout = async () => {
+    await adminApi.logout().catch(() => {})
+    setAudits([])
+    setManual([])
+    setAuth('login')
+  }
 
   const loadAudits = useCallback(async () => {
     try {
-      setAudits(await adminApi.audits(password))
+      setAudits(await adminApi.audits())
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) logout()
+      if (e instanceof ApiError && e.status === 401) expired()
       else toast.error('Could not load audits')
     }
-  }, [password, logout])
+  }, [expired])
 
   const loadManual = useCallback(async () => {
     try {
-      setManual(await adminApi.manualAssets(password))
-    } catch {
-      toast.error('Could not load no-QR records')
+      setManual(await adminApi.manualAssets())
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) expired()
+      else toast.error('Could not load no-QR records')
     }
-  }, [password])
+  }, [expired])
 
   useEffect(() => {
-    if (!password) return
+    if (auth !== 'ready') return
     void loadAudits()
     void loadManual()
-  }, [password, loadAudits, loadManual])
-
-  const login = async () => {
-    setLoggingIn(true)
-    try {
-      await adminApi.verify(pwInput)
-      sessionStorage.setItem('admin_password', pwInput)
-      setPassword(pwInput)
-      setLoginError(false)
-    } catch {
-      setLoginError(true)
-    } finally {
-      setLoggingIn(false)
-    }
-  }
+  }, [auth, loadAudits, loadManual])
 
   const exportExcel = async () => {
     try {
-      downloadBlob(await adminApi.exportAll(password), 'audit_report.xlsx')
-    } catch {
-      toast.error('Failed to export')
+      downloadBlob(await adminApi.exportAll(), 'audit_report.xlsx')
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) expired()
+      else toast.error('Failed to export')
     }
   }
 
-  if (!password) {
-    return (
-      <div className="flex min-h-dvh items-center justify-center p-4">
-        <Card className="w-full max-w-sm">
-          <CardHeader>
-            <CardTitle>Admin dashboard</CardTitle>
-            <CardDescription>Enter the admin password to continue.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form id="login-form" className="grid gap-2" onSubmit={(e) => { e.preventDefault(); void login() }}>
-              <Label htmlFor="admin-password">Password</Label>
-              <Input id="admin-password" type="password" autoComplete="current-password" value={pwInput}
-                onChange={(e) => setPwInput(e.target.value)} aria-invalid={loginError || undefined} />
-              {loginError && <p className="text-sm text-destructive" role="alert">Wrong password. Try again.</p>}
-            </form>
-          </CardContent>
-          <CardFooter className="flex-col gap-2">
-            <Button type="submit" form="login-form" disabled={loggingIn} className="w-full">{loggingIn && <Spinner />} Log in</Button>
-            <Button asChild variant="outline" className="w-full"><a href="/">Back to scanner</a></Button>
-          </CardFooter>
-        </Card>
-      </div>
-    )
+  if (auth === 'checking') {
+    return <div className="flex min-h-dvh items-center justify-center"><Spinner /></div>
   }
+
+  if (auth === 'login') return <LoginCard onDone={() => setAuth('ready')} />
 
   return (
     <div className="min-h-dvh">
@@ -105,7 +187,7 @@ export default function AdminApp() {
           <span className="mr-auto truncate font-semibold">Audit Dashboard</span>
           <Button asChild variant="ghost"><a href="/">Scanner</a></Button>
           <Button variant="outline" onClick={() => void exportExcel()}>Export Excel</Button>
-          <Button variant="ghost" onClick={logout}>Log out</Button>
+          <Button variant="ghost" onClick={() => void logout()}>Log out</Button>
         </div>
       </header>
 
@@ -117,13 +199,13 @@ export default function AdminApp() {
             <TabsTrigger value="unaudited">Unaudited</TabsTrigger>
           </TabsList>
           <TabsContent value="audits">
-            <AuditsTab password={password} audits={audits} reload={loadAudits} resolveToken={resolveToken} setResolveToken={setResolveToken} confirm={confirm} />
+            <AuditsTab audits={audits} reload={loadAudits} resolveToken={resolveToken} setResolveToken={setResolveToken} confirm={confirm} />
           </TabsContent>
           <TabsContent value="noqr">
-            <NoQrTab password={password} records={manual} reload={loadManual} confirm={confirm} />
+            <NoQrTab records={manual} reload={loadManual} confirm={confirm} />
           </TabsContent>
           <TabsContent value="unaudited">
-            <UnauditedTab password={password} />
+            <UnauditedTab />
           </TabsContent>
         </Tabs>
       </main>
