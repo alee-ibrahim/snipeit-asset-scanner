@@ -16,7 +16,6 @@ import { formatDate, setStoredToken } from '@/lib/helpers'
 import { DataTable, SortHeader } from '../components/data-table'
 
 interface Props {
-  password: string
   audits: AuditRecord[]
   reload: () => Promise<void>
   resolveToken: string
@@ -30,7 +29,7 @@ const statusVariant: Record<AuditStatus, 'default' | 'destructive' | 'secondary'
   resolved: 'secondary',
 }
 
-export function AuditsTab({ password, audits, reload, resolveToken, setResolveToken, confirm }: Props) {
+export function AuditsTab({ audits, reload, resolveToken, setResolveToken, confirm }: Props) {
   const [status, setStatus] = useState('all')
   const [search, setSearch] = useState('')
   const [selection, setSelection] = useState<RowSelectionState>({})
@@ -60,7 +59,7 @@ export function AuditsTab({ password, audits, reload, resolveToken, setResolveTo
     if (!ok) return
     setResolving(true)
     try {
-      const r = await adminApi.resolve(password, resolveToken, ids)
+      const r = await adminApi.resolve(resolveToken, ids)
       if (r.resolved > 0) {
         toast.success(`Resolved ${r.resolved} audit(s).${r.failed ? ` ${r.failed} failed.` : ''}`)
         setSelection({})
@@ -77,13 +76,13 @@ export function AuditsTab({ password, audits, reload, resolveToken, setResolveTo
 
   const remove = async (id: number) => {
     if (!(await confirm({ title: 'Delete audit record?', description: 'This removes the local record only. Snipe-IT is not changed.', confirmLabel: 'Delete' }))) return
-    await adminApi.deleteAudit(password, id).catch(() => toast.error('Failed to delete'))
+    await adminApi.deleteAudit(id).catch(() => toast.error('Failed to delete'))
     await reload()
   }
 
   const clearAll = async () => {
     if (!(await confirm({ title: 'Delete all audit records?', description: 'This cannot be undone. Snipe-IT is not changed.', confirmLabel: 'Delete all' }))) return
-    for (const a of audits) await adminApi.deleteAudit(password, a.id).catch(() => {})
+    for (const a of audits) await adminApi.deleteAudit(a.id).catch(() => {})
     await reload()
   }
 
@@ -135,7 +134,7 @@ export function AuditsTab({ password, audits, reload, resolveToken, setResolveTo
       ),
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  ], [resolveToken, password, audits])
+  ], [resolveToken, audits])
 
   const stats: Array<[string, number]> = [
     ['Total audits', audits.length],

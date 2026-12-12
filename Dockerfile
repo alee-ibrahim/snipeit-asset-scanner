@@ -25,7 +25,7 @@ FROM node:26.13.1-alpine AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json server.js ./
+COPY package.json server.js security.js ./
 COPY --from=web /app/web/dist ./web/dist
 # db/ is the scanner-data volume (SQLite + photos/)
 RUN mkdir -p db/photos

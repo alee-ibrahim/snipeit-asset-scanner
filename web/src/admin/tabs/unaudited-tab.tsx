@@ -23,7 +23,7 @@ const sets: Record<Filter, { title: string; file: string; pick: (d: SnipeAssetsR
   overdue: { title: 'Audit overdue', file: 'audit_overdue_assets.csv', pick: (d) => d.audit_overdue },
 }
 
-export function UnauditedTab({ password }: { password: string }) {
+export function UnauditedTab() {
   const [savedToken, setSavedToken] = useState(() => getStoredToken('snipeit_api_token') || '')
   const [tokenInput, setTokenInput] = useState('')
   const [data, setData] = useState<SnipeAssetsResponse | null>(null)
@@ -38,7 +38,7 @@ export function UnauditedTab({ password }: { password: string }) {
     setSavedToken(token)
     setLoading(true)
     try {
-      setData(await adminApi.snipeAssets(password, token, refresh))
+      setData(await adminApi.snipeAssets(token, refresh))
     } catch (e) {
       toast.error(`Failed to fetch assets: ${(e as Error).message}`)
       setSavedToken('')

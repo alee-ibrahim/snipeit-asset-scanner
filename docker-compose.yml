@@ -4,10 +4,10 @@ services:
     container_name: snipeit-asset-scanner
     restart: unless-stopped
     network_mode: host
-    environment:
-      - PORT=${PORT:-3000}
-      - SNIPEIT_URL=${SNIPEIT_URL}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
+    # All settings come from .env (see .env.example). The app refuses to start in production
+    # without a strong ADMIN_PASSWORD and a SESSION_SECRET.
+    env_file:
+      - .env
     volumes:
       - scanner-data:/app/db
 

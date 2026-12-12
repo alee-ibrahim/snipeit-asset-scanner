@@ -112,7 +112,8 @@ export const api = {
   assetById: (token: string, id: string) => request<Asset>(`/api/assets/${encodeURIComponent(id)}`, { headers: tokenHeaders(token) }),
   searchAsset: (token: string, query: string) =>
     request<Asset>(`/api/assets/search?query=${encodeURIComponent(query)}`, { headers: tokenHeaders(token) }),
-  userAudits: (userName: string) => request<AuditRecord[]>(`/api/audits/user/${encodeURIComponent(userName)}`),
+  // The server resolves the user from the token and only returns their own records
+  userAudits: (token: string) => request<AuditRecord[]>('/api/audits/mine', { headers: tokenHeaders(token) }),
   logAudit: (token: string, body: Record<string, unknown>) =>
     request<{ success: boolean; id: number; status: AuditStatus; snipeit_audit_posted: boolean }>('/api/audit', {
       method: 'POST', headers: tokenHeaders(token, true), body: JSON.stringify(body),
@@ -121,39 +122,46 @@ export const api = {
     request<ManualAsset & { success: boolean }>('/api/manual-assets', {
       method: 'POST', headers: tokenHeaders(token, true), body: JSON.stringify(body),
     }),
-  exportUserAudits: async (userName: string) => {
-    const res = await fetch(`/api/audits/export/user/${encodeURIComponent(userName)}`)
+  exportUserAudits: async (token: string) => {
+    const res = await fetch('/api/audits/export/mine', { headers: tokenHeaders(token) })
     if (!res.ok) throw new ApiError('Export failed', res.status)
     return res.blob()
   },
 }
 
 // ---- Admin ----
-const adminHeaders = (password: string, token?: string, json = false): HeadersInit => ({
-  'X-Admin-Password': password,
+// Admin auth is an httpOnly session cookie set by /api/admin/login (and /verify-otp); fetch sends it
+// automatically on same-origin requests, so nothing secret is kept in JS.
+const adminHeaders = (token?: string, json = false): HeadersInit => ({
   ...(token ? { 'X-Api-Token': token } : {}),
   ...(json ? { 'Content-Type': 'application/json' } : {}),
 })
 
+export interface AdminSession { authenticated: boolean; otp_enabled: boolean; otp_length: number }
+export type AdminLoginResult =
+  | { success: true; otp_required: false }
+  | { success: true; otp_required: true; challenge: string; sent_to: string[]; expires_in: number; otp_length: number }
+
+const postJson = <T,>(url: string, body: unknown) =>
+  request<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+
 export const adminApi = {
-  verify: (password: string) =>
-    request<{ success: boolean }>('/api/admin/verify', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }),
-    }),
-  audits: (password: string) => request<AuditRecord[]>('/api/audits', { headers: adminHeaders(password) }),
-  deleteAudit: (password: string, id: number) =>
-    request<{ success: boolean }>(`/api/audits/${id}`, { method: 'DELETE', headers: adminHeaders(password) }),
-  resolve: (password: string, token: string, ids: number[]) =>
+  session: () => request<AdminSession>('/api/admin/session', { cache: 'no-store' }),
+  login: (password: string) => postJson<AdminLoginResult>('/api/admin/login', { password }),
+  verifyOtp: (challenge: string, code: string) => postJson<{ success: boolean }>('/api/admin/verify-otp', { challenge, code }),
+  logout: () => postJson<{ success: boolean }>('/api/admin/logout', {}),
+  audits: () => request<AuditRecord[]>('/api/audits'),
+  deleteAudit: (id: number) => request<{ success: boolean }>(`/api/audits/${id}`, { method: 'DELETE' }),
+  resolve: (token: string, ids: number[]) =>
     request<{ success: boolean; resolved: number; failed: number; errors: Array<{ id: number; error: unknown }> }>('/api/audits/resolve', {
-      method: 'POST', headers: adminHeaders(password, token, true), body: JSON.stringify({ audit_ids: ids, resolved_by: 'Admin' }),
+      method: 'POST', headers: adminHeaders(token, true), body: JSON.stringify({ audit_ids: ids, resolved_by: 'Admin' }),
     }),
-  manualAssets: (password: string) => request<ManualAsset[]>('/api/manual-assets', { headers: adminHeaders(password) }),
-  deleteManualAsset: (password: string, id: number) =>
-    request<{ success: boolean }>(`/api/manual-assets/${id}`, { method: 'DELETE', headers: adminHeaders(password) }),
-  snipeAssets: (password: string, token: string, refresh: boolean) =>
-    request<SnipeAssetsResponse>(`/api/snipeit/assets${refresh ? '?refresh=true' : ''}`, { headers: adminHeaders(password, token) }),
-  exportAll: async (password: string) => {
-    const res = await fetch('/api/audits/export', { headers: adminHeaders(password) })
+  manualAssets: () => request<ManualAsset[]>('/api/manual-assets'),
+  deleteManualAsset: (id: number) => request<{ success: boolean }>(`/api/manual-assets/${id}`, { method: 'DELETE' }),
+  snipeAssets: (token: string, refresh: boolean) =>
+    request<SnipeAssetsResponse>(`/api/snipeit/assets${refresh ? '?refresh=true' : ''}`, { headers: adminHeaders(token) }),
+  exportAll: async () => {
+    const res = await fetch('/api/audits/export')
     if (!res.ok) throw new ApiError('Export failed', res.status)
     return res.blob()
   },

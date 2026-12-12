@@ -14,13 +14,12 @@ import { formatDate } from '@/lib/helpers'
 import { DataTable, SortHeader } from '../components/data-table'
 
 interface Props {
-  password: string
   records: ManualAsset[]
   reload: () => Promise<void>
   confirm: ReturnType<typeof useConfirm>['confirm']
 }
 
-export function NoQrTab({ password, records, reload, confirm }: Props) {
+export function NoQrTab({ records, reload, confirm }: Props) {
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [preview, setPreview] = useState<ManualAsset | null>(null)
@@ -40,7 +39,7 @@ export function NoQrTab({ password, records, reload, confirm }: Props) {
       confirmLabel: 'Delete',
     })
     if (!ok) return
-    await adminApi.deleteManualAsset(password, id).catch(() => toast.error('Failed to delete'))
+    await adminApi.deleteManualAsset(id).catch(() => toast.error('Failed to delete'))
     await reload()
   }
 
@@ -102,7 +101,7 @@ export function NoQrTab({ password, records, reload, confirm }: Props) {
       cell: ({ row }) => <Button size="icon-sm" variant="destructive" aria-label="Delete" onClick={() => void remove(row.original.id)}><Trash2Icon /></Button>,
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  ], [password])
+  ], [])
 
   const stats: Array<[string, number]> = [
     ['All records', records.length],

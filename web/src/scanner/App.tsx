@@ -70,7 +70,7 @@ export default function ScannerApp() {
       setLocations(locs)
       const saved = Number(sessionStorage.getItem('scanner_location'))
       if (saved && locs.some((l) => l.id === saved)) setLocationId(saved)
-      api.userAudits(displayName(u)).then((a) => setAuditCount(a.length)).catch(() => {})
+      api.userAudits(t).then((a) => setAuditCount(a.length)).catch(() => {})
     } catch {
       setSetupError(fromCache ? 'Saved token no longer works. Please enter it again.' : 'Could not connect. Check your API token.')
       removeStoredToken('snipeit_token')
@@ -239,7 +239,7 @@ export default function ScannerApp() {
 
   const exportMine = async () => {
     try {
-      downloadBlob(await api.exportUserAudits(userName), `my_audits_${userName}.xlsx`)
+      downloadBlob(await api.exportUserAudits(token), `my_audits_${userName}.xlsx`)
     } catch {
       toast.error('Failed to export audits')
     }

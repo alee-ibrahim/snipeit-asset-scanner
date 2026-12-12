@@ -8,13 +8,23 @@ const XLSX = require('xlsx');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const helmet = require('helmet');
+const {
+  loadSecurityConfig, safeEqual, clientIp, createLimiter, createLockout,
+  createSessions, createOtp, sendLoginCode
+} = require('./security');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Snipe-IT configuration - update this to your Snipe-IT URL
 const SNIPEIT_URL = process.env.SNIPEIT_URL || 'http://localhost:8080';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
+
+// Exits on unsafe production settings (weak ADMIN_PASSWORD, missing SESSION_SECRET, half-set RelayBoss)
+const sec = loadSecurityConfig();
+const sessions = createSessions(sec);
+const otp = createOtp(sec);
+const loginLockout = createLockout();
 
 // Asset cache (stores processed assets for 10 minutes)
 const assetCache = {
@@ -24,9 +34,65 @@ const assetCache = {
 };
 
 // Middleware
-app.use(cors());
-// Photos arrive as base64 data URLs (~1600px JPEG, usually < 1 MB), so allow larger JSON bodies
-app.use(express.json({ limit: '15mb' }));
+app.disable('x-powered-by');
+// Only trust X-Forwarded-* / CF-Connecting-IP from proxies listed in TRUST_PROXY
+app.set('trust proxy', sec.trustProxy);
+
+// Security headers. The CSP allows what the PWA needs: the zxing wasm decoder ('wasm-unsafe-eval'),
+// its module worker, blob:/data: images (photo previews) and the camera stream. Sonner/vaul/input-otp
+// inject <style> tags, hence 'unsafe-inline' for styles only. No upgrade-insecure-requests so plain-HTTP
+// LAN access keeps working.
+app.use(helmet({
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'wasm-unsafe-eval'"],
+      workerSrc: ["'self'", 'blob:'],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'blob:'],
+      mediaSrc: ["'self'", 'blob:', 'mediastream:'],
+      fontSrc: ["'self'", 'data:'],
+      connectSrc: ["'self'"],
+      manifestSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"]
+    }
+  },
+  strictTransportSecurity: { maxAge: 15552000, includeSubDomains: false },
+  crossOriginEmbedderPolicy: false,
+  referrerPolicy: { policy: 'same-origin' }
+}));
+app.use((req, res, next) => {
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=(), payment=(), usb=()');
+  next();
+});
+
+// CORS: same-origin only unless CORS_ORIGINS lists other origins. Cookies are never shared cross-origin.
+if (sec.corsOrigins.length) {
+  app.use('/api', cors({ origin: sec.corsOrigins, credentials: false }));
+}
+
+// Refuse cross-site state-changing requests (defence in depth on top of SameSite=Strict cookies)
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const origin = req.headers.origin;
+  if (!origin) return next(); // non-browser client: no ambient cookies to abuse
+  let host;
+  try { host = new URL(origin).host; } catch { host = null; }
+  if (host && host === req.get('host')) return next();
+  if (sec.corsOrigins.includes(origin.replace(/\/+$/, ''))) return next();
+  return res.status(403).json({ error: 'Cross-origin request refused' });
+});
+
+// Moderate per-IP limit on every API call (token-carrying calls proxy to Snipe-IT)
+app.use('/api', createLimiter({ name: 'api', windowMs: 60 * 1000, max: sec.apiPerMinute }));
+
+// Photos arrive as base64 data URLs (~1600px JPEG, usually < 1 MB): only that route takes large bodies
+app.use('/api/manual-assets', express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '100kb' }));
 // Built React frontend (web/ -> web/dist via `pnpm build`). Hashed assets are immutable;
 // HTML, the service worker and the manifest must always revalidate so PWA updates land.
 const WEB_DIST = path.join(__dirname, 'web', 'dist');
@@ -121,7 +187,55 @@ function snipeHeaders(apiToken) {
 }
 
 function isAdmin(req) {
-  return req.headers['x-admin-password'] === ADMIN_PASSWORD;
+  return Boolean(sessions.current(req));
+}
+
+// Admin routes: a valid session cookie from /api/admin/login (+ code when RelayBoss is configured)
+function requireAdmin(req, res, next) {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'Admin login required' });
+  next();
+}
+
+// Resolve the Snipe-IT user behind an API token (cached 5 min per token hash).
+// The display name matches what the scanner stores in audits.user_name.
+const userCache = new Map();
+const USER_CACHE_TTL = 5 * 60 * 1000;
+function displayName(user) {
+  if (!user) return 'Unknown';
+  return `${user.first_name || ''} ${user.last_name || ''}`.trim() || user.username || 'Unknown';
+}
+async function resolveUser(apiToken) {
+  const key = crypto.createHash('sha256').update(apiToken).digest('hex');
+  const hit = userCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.user;
+  const response = await axios.get(`${SNIPEIT_URL}/api/v1/users/me`, { headers: snipeHeaders(apiToken) });
+  const data = response.data || {};
+  if (!data.id || data.status === 'error') {
+    throw Object.assign(new Error('Snipe-IT rejected the API token'), { response: { status: 401 } });
+  }
+  const user = { id: data.id, username: data.username, name: displayName(data), raw: data };
+  if (userCache.size > 1000) userCache.clear();
+  userCache.set(key, { user, exp: Date.now() + USER_CACHE_TTL });
+  return user;
+}
+
+// Token routes: require X-API-Token and resolve the user it belongs to (req.snipeUser)
+async function requireUser(req, res, next) {
+  const apiToken = req.headers['x-api-token'];
+  if (!apiToken || typeof apiToken !== 'string') return res.status(401).json({ error: 'API token required' });
+  try {
+    req.snipeUser = await resolveUser(apiToken);
+    next();
+  } catch (error) {
+    const status = error.response?.status;
+    if (status === 401 || status === 403) return res.status(401).json({ error: 'Snipe-IT rejected the API token' });
+    console.error('Error resolving user:', error.response?.data || error.message);
+    res.status(502).json({ error: 'Could not reach Snipe-IT' });
+  }
+}
+
+function safeFileName(s) {
+  return String(s || 'user').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'user';
 }
 
 // Extract the SAP asset number from Snipe-IT custom fields
@@ -234,10 +348,10 @@ function savePhoto(dataUrl) {
   return fileName;
 }
 
-// Photo links carry an HMAC signature (keyed on the admin password) so <img> tags and
-// Excel hyperlinks work without the admin header. Changing ADMIN_PASSWORD revokes them.
+// Photo links carry an HMAC signature (keyed on a key derived from SESSION_SECRET) so <img> tags and
+// Excel hyperlinks work without an admin session. Changing SESSION_SECRET revokes them.
 function photoSig(fileName) {
-  return crypto.createHmac('sha256', `photo:${ADMIN_PASSWORD}`).update(fileName).digest('hex').slice(0, 32);
+  return crypto.createHmac('sha256', sec.photoKey).update(fileName).digest('hex').slice(0, 32);
 }
 
 function photoUrl(fileName, base = '') {
@@ -245,9 +359,11 @@ function photoUrl(fileName, base = '') {
   return `${base}/api/photos/${encodeURIComponent(fileName)}?sig=${photoSig(fileName)}`;
 }
 
+// Absolute base for links in the Excel export. PUBLIC_URL wins; otherwise the request
+// (req.protocol honours X-Forwarded-Proto only from trusted proxies).
 function requestBase(req) {
-  const proto = req.headers['x-forwarded-proto'] || req.protocol;
-  return `${proto}://${req.get('host')}`;
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  return `${req.protocol}://${req.get('host')}`;
 }
 
 // API Routes
@@ -315,6 +431,9 @@ app.get('/api/assets/:id', async (req, res) => {
   if (!apiToken) {
     return res.status(401).json({ error: 'API token required' });
   }
+  if (!/^\d+$/.test(id)) {
+    return res.status(400).json({ error: 'Invalid asset id' });
+  }
 
   try {
     const response = await axios.get(`${SNIPEIT_URL}/api/v1/hardware/${id}`, {
@@ -363,7 +482,7 @@ app.get('/api/user', async (req, res) => {
 });
 
 // Post audit to Snipe-IT and save locally
-app.post('/api/audit', async (req, res) => {
+app.post('/api/audit', requireUser, async (req, res) => {
   const apiToken = req.headers['x-api-token'];
   const {
     asset_id,
@@ -374,12 +493,13 @@ app.post('/api/audit', async (req, res) => {
     expected_location_name,
     actual_location_id,
     actual_location_name,
-    notes,
-    user_name
-  } = req.body;
+    notes
+  } = req.body || {};
+  // Who audited comes from the token, never from the request body
+  const user_name = req.snipeUser.name;
 
-  if (!apiToken) {
-    return res.status(401).json({ error: 'API token required' });
+  if (!asset_tag || !actual_location_id || !actual_location_name) {
+    return res.status(400).json({ error: 'asset_tag and actual location are required' });
   }
 
   // Determine status
@@ -421,23 +541,86 @@ app.post('/api/audit', async (req, res) => {
   }
 });
 
-// Verify admin password
-app.post('/api/admin/verify', (req, res) => {
-  const { password } = req.body;
-  if (password === ADMIN_PASSWORD) {
-    res.json({ success: true });
-  } else {
-    res.status(401).json({ error: 'Invalid password' });
+// ---------------------------------------------------------------------------
+// Admin login: password (+ one-time code via RelayBoss when configured) -> session cookie
+// ---------------------------------------------------------------------------
+
+const loginLimiter = createLimiter({ name: 'login', windowMs: 15 * 60 * 1000, max: sec.loginPer15Min });
+
+function lockoutGuard(req, res, next) {
+  const wait = loginLockout.lockedFor(clientIp(req));
+  if (wait > 0) {
+    res.setHeader('Retry-After', String(wait));
+    return res.status(429).json({ error: `Too many failed attempts. Try again in ${Math.ceil(wait / 60)} min.`, retry_after: wait });
   }
+  next();
+}
+
+app.get('/api/admin/session', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ authenticated: isAdmin(req), otp_enabled: sec.otpEnabled, otp_length: sec.otpLength });
+});
+
+app.post('/api/admin/login', loginLimiter, lockoutGuard, async (req, res) => {
+  const ip = clientIp(req);
+  if (!sec.adminPassword) return res.status(503).json({ error: 'Admin login is disabled (ADMIN_PASSWORD not set)' });
+  const password = req.body?.password;
+  if (typeof password !== 'string' || !safeEqual(password, sec.adminPassword)) {
+    loginLockout.fail(ip);
+    console.warn(`Admin login: wrong password from ${ip}`);
+    return res.status(401).json({ error: 'Invalid password' });
+  }
+
+  if (!sec.otpEnabled) {
+    loginLockout.clear(ip);
+    sessions.start(req, res);
+    console.log(`Admin login from ${ip} (password only)`);
+    return res.json({ success: true, otp_required: false });
+  }
+
+  const challenge = otp.create();
+  const sentTo = await sendLoginCode(sec, challenge.code, ip);
+  if (!sentTo.length) {
+    otp.discard(challenge.id);
+    return res.status(502).json({ error: 'Could not send the login code. Try again later.' });
+  }
+  console.log(`Admin login code sent for ${ip} to ${sentTo.join(', ')}`);
+  res.json({
+    success: true,
+    otp_required: true,
+    challenge: challenge.id,
+    sent_to: sentTo,
+    expires_in: Math.round(sec.otpTtlMs / 1000),
+    otp_length: sec.otpLength
+  });
+});
+
+app.post('/api/admin/verify-otp', loginLimiter, lockoutGuard, (req, res) => {
+  const ip = clientIp(req);
+  if (!sec.otpEnabled) return res.status(400).json({ error: 'Login codes are not enabled' });
+  const { challenge, code } = req.body || {};
+  const result = otp.check(challenge, typeof code === 'string' ? code.trim() : code);
+  if (result === 'ok') {
+    loginLockout.clear(ip);
+    sessions.start(req, res);
+    console.log(`Admin login from ${ip} (password + code)`);
+    return res.json({ success: true });
+  }
+  loginLockout.fail(ip);
+  console.warn(`Admin login: ${result} code from ${ip}`);
+  if (result === 'expired') {
+    return res.status(410).json({ error: 'The code expired or was used up. Log in again.', restart: true });
+  }
+  res.status(401).json({ error: 'Wrong code' });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  sessions.end(req, res);
+  res.json({ success: true });
 });
 
 // Get all audits (for admin dashboard)
-app.get('/api/audits', (req, res) => {
-  const adminPassword = req.headers['x-admin-password'];
-  if (adminPassword !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Admin password required' });
-  }
-
+app.get('/api/audits', requireAdmin, (req, res) => {
   try {
     const stmt = db.prepare('SELECT * FROM audits ORDER BY created_at DESC');
     const audits = stmt.all();
@@ -448,12 +631,12 @@ app.get('/api/audits', (req, res) => {
   }
 });
 
-// Get audits for a specific user (for user export)
-app.get('/api/audits/user/:username', (req, res) => {
-  const { username } = req.params;
+// The caller's own audits. The user comes from X-API-Token (Snipe-IT /users/me); the legacy
+// :username path segment is ignored, so nobody can read another user's records.
+app.get(['/api/audits/mine', '/api/audits/user/:username'], requireUser, (req, res) => {
   try {
     const stmt = db.prepare('SELECT * FROM audits WHERE user_name = ? ORDER BY created_at DESC');
-    const audits = stmt.all(username);
+    const audits = stmt.all(req.snipeUser.name);
     res.json(audits);
   } catch (error) {
     console.error('Error fetching user audits:', error.message);
@@ -462,12 +645,7 @@ app.get('/api/audits/user/:username', (req, res) => {
 });
 
 // Export audits to Excel (admin - all audits)
-app.get('/api/audits/export', (req, res) => {
-  const adminPassword = req.headers['x-admin-password'];
-  if (adminPassword !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Admin password required' });
-  }
-
+app.get('/api/audits/export', requireAdmin, (req, res) => {
   try {
     const stmt = db.prepare('SELECT * FROM audits ORDER BY created_at DESC');
     const audits = stmt.all();
@@ -508,8 +686,8 @@ app.get('/api/audits/export', (req, res) => {
 });
 
 // Export audits for specific user (user export)
-app.get('/api/audits/export/user/:username', (req, res) => {
-  const { username } = req.params;
+app.get(['/api/audits/export/mine', '/api/audits/export/user/:username'], requireUser, (req, res) => {
+  const username = req.snipeUser.name;
   try {
     const stmt = db.prepare('SELECT * FROM audits WHERE user_name = ? ORDER BY created_at DESC');
     const audits = stmt.all(username);
@@ -536,7 +714,7 @@ app.get('/api/audits/export/user/:username', (req, res) => {
 
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
-    res.setHeader('Content-Disposition', `attachment; filename=my_audits_${username}.xlsx`);
+    res.setHeader('Content-Disposition', `attachment; filename=my_audits_${safeFileName(username)}.xlsx`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(buffer);
   } catch (error) {
@@ -546,14 +724,9 @@ app.get('/api/audits/export/user/:username', (req, res) => {
 });
 
 // Get all assets from Snipe-IT with audit info (admin only)
-app.get('/api/snipeit/assets', async (req, res) => {
-  const adminPassword = req.headers['x-admin-password'];
+app.get('/api/snipeit/assets', requireAdmin, async (req, res) => {
   const apiToken = req.headers['x-api-token'];
   const forceRefresh = req.query.refresh === 'true';
-
-  if (adminPassword !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Admin password required' });
-  }
 
   if (!apiToken) {
     return res.status(401).json({ error: 'Snipe-IT API token required' });
@@ -703,15 +876,10 @@ app.get('/api/snipeit/assets', async (req, res) => {
 });
 
 // Update asset location in Snipe-IT (admin only)
-app.patch('/api/assets/:id/location', async (req, res) => {
-  const adminPassword = req.headers['x-admin-password'];
+app.patch('/api/assets/:id/location', requireAdmin, async (req, res) => {
   const apiToken = req.headers['x-api-token'];
-  const { location_id } = req.body;
+  const { location_id } = req.body || {};
   const { id } = req.params;
-
-  if (adminPassword !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Admin password required' });
-  }
 
   if (!apiToken) {
     return res.status(401).json({ error: 'Snipe-IT API token required' });
@@ -719,6 +887,9 @@ app.patch('/api/assets/:id/location', async (req, res) => {
 
   if (!location_id) {
     return res.status(400).json({ error: 'location_id is required' });
+  }
+  if (!/^\d+$/.test(id)) {
+    return res.status(400).json({ error: 'Invalid asset id' });
   }
 
   try {
@@ -743,14 +914,9 @@ app.patch('/api/assets/:id/location', async (req, res) => {
 });
 
 // Resolve mismatch audits (update location in Snipe-IT and mark as resolved)
-app.post('/api/audits/resolve', async (req, res) => {
-  const adminPassword = req.headers['x-admin-password'];
+app.post('/api/audits/resolve', requireAdmin, async (req, res) => {
   const apiToken = req.headers['x-api-token'];
-  const { audit_ids, resolved_by } = req.body;
-
-  if (adminPassword !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Admin password required' });
-  }
+  const { audit_ids, resolved_by } = req.body || {};
 
   if (!apiToken) {
     return res.status(401).json({ error: 'Snipe-IT API token required' });
@@ -825,18 +991,16 @@ app.post('/api/audits/resolve', async (req, res) => {
 // No-QR assets: asset number + description + photo, recorded without scanning
 // ---------------------------------------------------------------------------
 
-app.post('/api/manual-assets', async (req, res) => {
+app.post('/api/manual-assets', requireUser, async (req, res) => {
   const apiToken = req.headers['x-api-token'];
-  if (!apiToken) {
-    return res.status(401).json({ error: 'API token required' });
-  }
+  req.body = req.body || {};
 
   const assetNumber = String(req.body.asset_number || '').trim();
   const description = String(req.body.description || '').trim();
   const notes = String(req.body.notes || '').trim() || null;
   const locationId = parseInt(req.body.location_id, 10) || null;
   const locationName = req.body.location_name || null;
-  const userName = req.body.user_name || 'Unknown';
+  const userName = req.snipeUser.name; // from the token, never the body
 
   if (!assetNumber) return res.status(400).json({ error: 'Asset number is required' });
   if (!description) return res.status(400).json({ error: 'Description is required' });
@@ -937,15 +1101,13 @@ app.post('/api/manual-assets', async (req, res) => {
 });
 
 // List no-QR records (admin)
-app.get('/api/manual-assets', (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: 'Admin password required' });
+app.get('/api/manual-assets', requireAdmin, (req, res) => {
   const rows = db.prepare('SELECT * FROM manual_assets ORDER BY created_at DESC, id DESC').all();
   res.json(rows.map(row => ({ ...row, photo_url: photoUrl(row.photo_file) })));
 });
 
 // Delete a no-QR record and its photo (admin). The linked audit row (if any) is kept.
-app.delete('/api/manual-assets/:id', (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: 'Admin password required' });
+app.delete('/api/manual-assets/:id', requireAdmin, (req, res) => {
   const row = db.prepare('SELECT photo_file FROM manual_assets WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Not found' });
   db.prepare('DELETE FROM manual_assets WHERE id = ?').run(req.params.id);
@@ -953,7 +1115,7 @@ app.delete('/api/manual-assets/:id', (req, res) => {
   res.json({ success: true });
 });
 
-// Serve a stored photo. Requires the HMAC signature from photoUrl() (or the admin header).
+// Serve a stored photo. Requires the HMAC signature from photoUrl() (or an admin session).
 app.get('/api/photos/:file', (req, res) => {
   const fileName = path.basename(req.params.file);
   const sig = String(req.query.sig || '');
@@ -1011,12 +1173,7 @@ function linkPhotoColumn(ws) {
 }
 
 // Delete audit record (admin only)
-app.delete('/api/audits/:id', (req, res) => {
-  const adminPassword = req.headers['x-admin-password'];
-  if (adminPassword !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Admin password required' });
-  }
-
+app.delete('/api/audits/:id', requireAdmin, (req, res) => {
   try {
     const stmt = db.prepare('DELETE FROM audits WHERE id = ?');
     stmt.run(req.params.id);
@@ -1043,4 +1200,6 @@ app.listen(PORT, () => {
   console.log(`Snipe-IT Scan server running on http://localhost:${PORT}`);
   console.log(`Admin dashboard: http://localhost:${PORT}/admin`);
   console.log(`Snipe-IT URL: ${SNIPEIT_URL}`);
+  console.log(`Admin login: password${sec.otpEnabled ? ` + ${sec.otpLength}-digit code via RelayBoss (${sec.recipients.length} recipient(s))` : ' only'}`);
+  console.log(`Trust proxy: ${JSON.stringify(sec.trustProxy)}`);
 });
